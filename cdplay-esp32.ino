@@ -1,10 +1,7 @@
 #include <Arduino.h>
 #include <ESP_I2S.h>
 #include <U8g2lib.h>
-#include <WiFi.h>
-#include <WiFiClient.h>
 #include <Wire.h>
-#include "secrets.h"
 #include "freertos/stream_buffer.h"
 #include "usb/usb_host.h"
 
@@ -17,25 +14,20 @@ static constexpr int I2S_LRCLK_PIN = 6;
 static constexpr int I2S_MCLK_PIN = 7;
 static constexpr int OLED_SDA_PIN = 8;
 static constexpr int OLED_SCL_PIN = 9;
-// Seven independent digital button inputs. GPIO4-7 are reserved for I2S.
 static constexpr int BUTTON_PREV_PIN = 10;
 static constexpr int BUTTON_PLAY_PIN = 11;
 static constexpr int BUTTON_NEXT_PIN = 12;
 static constexpr int BUTTON_SEEK_BACK_PIN = 13;
 static constexpr int BUTTON_STOP_PIN = 14;
-static constexpr int BUTTON_SEEK_FORWARD_PIN = 15;
-static constexpr int BUTTON_MENU_PIN = 16;
+static constexpr int BUTTON_SEEK_FWD_PIN = 15;
 static constexpr size_t CDDA_SECTOR_BYTES = 2352;
 // About 533 ms of protection against seek/retry delays caused by vibration.
 static constexpr size_t AUDIO_PREBUFFER_SECTORS = 40;
 static constexpr size_t AUDIO_BUFFER_SECTORS = 48;
 
 static I2SClass i2s;
-#if 1
-static U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE, OLED_SCL_PIN, OLED_SDA_PIN);
-#else
-static U8G2_SH1106_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE, OLED_SCL_PIN, OLED_SDA_PIN);
-#endif
+static U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(
+    U8G2_R0, U8X8_PIN_NONE, OLED_SCL_PIN, OLED_SDA_PIN);
 static StreamBufferHandle_t audioBuffer = nullptr;
 static TaskHandle_t audioTaskHandle = nullptr;
 static volatile uint32_t audioBytesWritten = 0;
@@ -74,48 +66,6 @@ static TocTrack tocTracks[99] = {};
 static uint8_t tocTrackCount = 0;
 static int32_t discLeadOutLba = 0;
 static bool discLeadOutFound = false;
-static volatile uint32_t discGeneration = 0;
-static volatile bool cddbLookupRequested = false;
-static volatile bool cddbLookupRunning = false;
-static String cddbDiscTitle;
-static String cddbTrackTitles[99];
-static String cddbCategory;
-static String cddbDiscIdText;
-static volatile bool cddbMetadataReady = false;
-static constexpr uint8_t CDDB_MAX_CANDIDATES = 12;
-struct CddbCandidate {
-  String category;
-  String discId;
-  String title;
-};
-static bool cddbParseMatchLine(const String &line,
-                               CddbCandidate &candidate);
-static uint8_t cddbParseMatches(
-    const String &body,
-    CddbCandidate matches[CDDB_MAX_CANDIDATES]);
-static CddbCandidate cddbCandidates[CDDB_MAX_CANDIDATES];
-static volatile uint8_t cddbCandidateCount = 0;
-static volatile uint8_t cddbCandidateSelection = 0;
-static volatile bool cddbCandidatesReady = false;
-static volatile int8_t cddbReadCandidateRequested = -1;
-enum class CddbStatus : uint8_t {
-  Idle,
-  WaitingWifi,
-  Querying,
-  Reading,
-  Ready,
-  NoMatch,
-  NetworkError
-};
-static volatile CddbStatus cddbStatus = CddbStatus::Idle;
-static bool wifiWasConnected = false;
-static bool wifiBeginIssued = false;
-static bool wifiScanStarted = false;
-static bool wifiScanFinished = false;
-static wifi_auth_mode_t configuredWifiAuth = WIFI_AUTH_MAX;
-static int32_t configuredWifiChannel = 0;
-static uint8_t configuredWifiBssid[6] = {};
-static bool configuredWifiBssidFound = false;
 static uint8_t displayedTrackIndex = 0;
 static volatile int8_t requestedTrackIndex = -1;
 static volatile int32_t requestedPlaybackLba = -1;
@@ -132,9 +82,6 @@ static uint32_t readCdStartedAt = 0;
 static uint32_t readCdHash = 2166136261UL;
 static uint32_t concealedSectorCount = 0;
 static uint8_t silenceSector[CDDA_SECTOR_BYTES] = {};
-
-enum class UiMode : uint8_t { Track, PlayMode, Cddb };
-static UiMode uiMode = UiMode::Track;
 
 enum class RepeatMode : uint8_t { Off, All, One };
 static volatile RepeatMode repeatMode = RepeatMode::Off;
@@ -159,7 +106,6 @@ enum class PlayerStatus : uint8_t {
 static volatile PlayerStatus playerStatus = PlayerStatus::WaitingDrive;
 
 static void buildShuffleOrder(int firstTrackIndex = -1);
-static void requestCddbLookup();
 
 static void buildShuffleOrder(int firstTrackIndex) {
   shuffleOrderCount = 0;
@@ -339,7 +285,7 @@ static bool startI2sAudio() {
     audioBuffer = nullptr;
     return false;
   }
-  Serial.println("I2S ready: SDIN=4 BCLK=5 LRCLK=6 MCLK=7, digital volume control disabled (100%).");
+  Serial.println("I2S ready: SDIN=4 BCLK=5 LRCLK=6 MCLK=7, full-scale output.");
   return true;
 }
 
@@ -425,18 +371,7 @@ static const char *senseDescription(uint8_t key, uint8_t asc, uint8_t ascq) {
 }
 
 static void enterNoDiscState() {
-  ++discGeneration;
-  cddbLookupRequested = false;
-  cddbMetadataReady = false;
-  cddbCandidatesReady = false;
-  cddbCandidateCount = 0;
-  cddbReadCandidateRequested = -1;
-  cddbStatus = CddbStatus::Idle;
   stoppedMediaPoll = false;
-  cddbDiscTitle = "";
-  cddbCategory = "";
-  cddbDiscIdText = "";
-  for (String &title : cddbTrackTitles) title = "";
   playbackAbort = true;
   userStopRequested = false;
   playbackPaused = false;
@@ -525,365 +460,6 @@ static bool parseTocHeader(const uint8_t *data, size_t length) {
   Serial.printf("TOC header: tracks %u-%u, requesting %u bytes.\n", data[2],
                 data[3], tocTransferLength);
   return true;
-}
-
-static uint8_t cddbDigitSum(uint32_t value) {
-  uint8_t sum = 0;
-  do {
-    sum += value % 10;
-    value /= 10;
-  } while (value != 0);
-  return sum;
-}
-
-static bool cddbGet(const String &command, String &body) {
-  WiFiClient client;
-  client.setTimeout(8000);
-  if (!client.connect("freedbtest.dyndns.org", 80)) {
-    Serial.println("CDDB: connection failed.");
-    return false;
-  }
-
-  String path = "/~cddb/cddb.cgi?cmd=" + command +
-                "&hello=esp32+cdplayer+cdplay-esp32+0.1&proto=6";
-  client.print("GET " + path + " HTTP/1.0\r\n"
-               "Host: freedbtest.dyndns.org\r\n"
-               "User-Agent: cdplay-esp32/0.1\r\n"
-               "Connection: close\r\n\r\n");
-
-  const String httpStatus = client.readStringUntil('\n');
-  if (httpStatus.indexOf(" 200 ") < 0) {
-    Serial.printf("CDDB: HTTP error: %s\n", httpStatus.c_str());
-    client.stop();
-    return false;
-  }
-  while (client.connected()) {
-    String header = client.readStringUntil('\n');
-    header.trim();
-    if (header.length() == 0) break;
-  }
-  body = client.readString();
-  client.stop();
-  return body.length() != 0;
-}
-
-static bool cddbParseMatchLine(const String &line, CddbCandidate &candidate) {
-  String match = line;
-  match.trim();
-  const int firstSpace = match.indexOf(' ');
-  const int secondSpace = match.indexOf(' ', firstSpace + 1);
-  if (firstSpace <= 0 || secondSpace <= firstSpace) return false;
-  candidate.category = match.substring(0, firstSpace);
-  candidate.discId = match.substring(firstSpace + 1, secondSpace);
-  candidate.title = match.substring(secondSpace + 1);
-  return true;
-}
-
-static uint8_t cddbParseMatches(const String &body,
-                                CddbCandidate matches[CDDB_MAX_CANDIDATES]) {
-  int lineStart = 0;
-  int lineEnd = body.indexOf('\n');
-  if (lineEnd < 0) lineEnd = body.length();
-  String first = body.substring(0, lineEnd);
-  first.trim();
-  const int status = first.substring(0, 3).toInt();
-
-  if (status == 200) {
-    return cddbParseMatchLine(first.substring(4), matches[0]) ? 1 : 0;
-  }
-  if (status != 210 && status != 211) {
-    Serial.printf("CDDB query: %s\n", first.c_str());
-    return 0;
-  }
-
-  uint8_t count = 0;
-  lineStart = lineEnd + 1;
-  while (lineStart < body.length() && count < CDDB_MAX_CANDIDATES) {
-    lineEnd = body.indexOf('\n', lineStart);
-    if (lineEnd < 0) lineEnd = body.length();
-    String line = body.substring(lineStart, lineEnd);
-    line.trim();
-    if (line == ".") break;
-    if (cddbParseMatchLine(line, matches[count])) ++count;
-    lineStart = lineEnd + 1;
-  }
-  return count;
-}
-
-static void cddbParseReadResponse(const String &body, uint8_t trackCount,
-                                  String &discTitle,
-                                  String trackTitles[99]) {
-  int start = 0;
-  while (start < body.length()) {
-    int end = body.indexOf('\n', start);
-    if (end < 0) end = body.length();
-    String line = body.substring(start, end);
-    if (line.endsWith("\r")) line.remove(line.length() - 1);
-
-    if (line.startsWith("DTITLE=")) {
-      discTitle += line.substring(7);
-    } else if (line.startsWith("TTITLE")) {
-      const int equals = line.indexOf('=');
-      if (equals > 6) {
-        const int index = line.substring(6, equals).toInt();
-        if (index >= 0 && index < trackCount) {
-          trackTitles[index] += line.substring(equals + 1);
-        }
-      }
-    }
-    start = end + 1;
-  }
-}
-
-static void cddbLookupTask(void *) {
-  const uint32_t generation = discGeneration;
-  const uint8_t count = tocTrackCount;
-  int32_t starts[99] = {};
-  for (uint8_t i = 0; i < count; ++i) starts[i] = tocTracks[i].startLba;
-  const int32_t leadOut = discLeadOutLba;
-
-  uint32_t checksum = 0;
-  String query;
-  query.reserve(32 + count * 9);
-  for (uint8_t i = 0; i < count; ++i) {
-    const uint32_t absoluteSeconds = (starts[i] + 150) / 75;
-    checksum += cddbDigitSum(absoluteSeconds);
-  }
-  const uint32_t firstSeconds = (starts[0] + 150) / 75;
-  const uint32_t leadOutSeconds = (leadOut + 150) / 75;
-  const uint32_t totalSeconds = leadOutSeconds - firstSeconds;
-  const uint32_t discId =
-      ((checksum % 255) << 24) | (totalSeconds << 8) | count;
-
-  char id[9];
-  snprintf(id, sizeof(id), "%08lx", (unsigned long)discId);
-  query = "cddb+query+" + String(id) + "+" + String(count);
-  for (uint8_t i = 0; i < count; ++i) {
-    query += "+" + String(starts[i] + 150);
-  }
-  query += "+" + String(leadOutSeconds);
-  String category;
-  String matchedId;
-  const int8_t selectedCandidate = cddbReadCandidateRequested;
-  cddbReadCandidateRequested = -1;
-
-  if (selectedCandidate >= 0 &&
-      selectedCandidate < (int8_t)cddbCandidateCount) {
-    cddbStatus = CddbStatus::Reading;
-    category = cddbCandidates[selectedCandidate].category;
-    matchedId = cddbCandidates[selectedCandidate].discId;
-    Serial.printf("CDDB: reading selected candidate %d: %s\n",
-                  selectedCandidate + 1,
-                  cddbCandidates[selectedCandidate].title.c_str());
-  } else {
-    cddbStatus = CddbStatus::Querying;
-    Serial.printf("CDDB: querying disc %s (%u tracks)...\n", id, count);
-    String queryBody;
-    CddbCandidate matches[CDDB_MAX_CANDIDATES];
-    if (!cddbGet(query, queryBody)) {
-      cddbStatus = CddbStatus::NetworkError;
-      cddbLookupRunning = false;
-      vTaskDelete(nullptr);
-      return;
-    }
-    const uint8_t matchCount = cddbParseMatches(queryBody, matches);
-    if (matchCount == 0) {
-      Serial.println("CDDB: no matching entry found.");
-      cddbStatus = CddbStatus::NoMatch;
-      cddbLookupRunning = false;
-      vTaskDelete(nullptr);
-      return;
-    }
-    Serial.printf("CDDB: %u candidate(s) found.\n", matchCount);
-    for (uint8_t i = 0; i < matchCount; ++i) {
-      Serial.printf("  %u: %s [%s %s]\n", i + 1, matches[i].title.c_str(),
-                    matches[i].category.c_str(), matches[i].discId.c_str());
-    }
-    if (generation == discGeneration) {
-      cddbCandidatesReady = false;
-      for (uint8_t i = 0; i < matchCount; ++i) {
-        cddbCandidates[i] = matches[i];
-      }
-      cddbCandidateSelection = 0;
-      cddbCandidateCount = matchCount;
-      cddbCandidatesReady = true;
-    }
-    category = matches[0].category;
-    matchedId = matches[0].discId;
-    Serial.printf("CDDB match: %s\n", matches[0].title.c_str());
-    if (matchCount > 1) {
-      Serial.println("CDDB: candidate 1 selected automatically; "
-                     "use CDDB mode to choose another.");
-    }
-    cddbStatus = CddbStatus::Reading;
-  }
-
-  String readBody;
-  if (cddbGet("cddb+read+" + category + "+" + matchedId, readBody)) {
-    String discTitle;
-    String titles[99];
-    cddbParseReadResponse(readBody, count, discTitle, titles);
-    if (generation == discGeneration) {
-      cddbMetadataReady = false;
-      cddbDiscTitle = discTitle;
-      cddbCategory = category;
-      cddbDiscIdText = matchedId;
-      for (uint8_t i = 0; i < count; ++i) cddbTrackTitles[i] = titles[i];
-      cddbMetadataReady = true;
-      cddbStatus = CddbStatus::Ready;
-      Serial.printf("CDDB album: %s\n", cddbDiscTitle.c_str());
-      for (uint8_t i = 0; i < count; ++i) {
-        Serial.printf("  Track %u: %s\n", tocTracks[i].number,
-                      cddbTrackTitles[i].c_str());
-      }
-    }
-  } else {
-    cddbStatus = CddbStatus::NetworkError;
-  }
-  cddbLookupRunning = false;
-  vTaskDelete(nullptr);
-}
-
-static void requestCddbLookup() {
-  cddbLookupRequested = true;
-  cddbStatus = WiFi.status() == WL_CONNECTED ? CddbStatus::Querying
-                                             : CddbStatus::WaitingWifi;
-}
-
-static const char *wifiAuthName(wifi_auth_mode_t auth) {
-  switch (auth) {
-    case WIFI_AUTH_OPEN: return "OPEN";
-    case WIFI_AUTH_WEP: return "WEP";
-    case WIFI_AUTH_WPA_PSK: return "WPA";
-    case WIFI_AUTH_WPA2_PSK: return "WPA2";
-    case WIFI_AUTH_WPA_WPA2_PSK: return "WPA/WPA2";
-    case WIFI_AUTH_WPA2_ENTERPRISE: return "WPA2-EAP";
-    case WIFI_AUTH_WPA3_PSK: return "WPA3";
-    case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2/WPA3";
-    default: return "OTHER";
-  }
-}
-
-static void handleWifiEvent(arduino_event_id_t event,
-                            arduino_event_info_t info) {
-  if (event == ARDUINO_EVENT_WIFI_STA_CONNECTED) {
-    Serial.println("Wi-Fi associated with access point; waiting for DHCP...");
-  } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
-    Serial.print("Wi-Fi DHCP completed, IP: ");
-    Serial.println(IPAddress(info.got_ip.ip_info.ip.addr));
-  } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
-    const uint8_t reason = info.wifi_sta_disconnected.reason;
-    Serial.printf("Wi-Fi connection failed/disconnected (reason %u", reason);
-    switch (reason) {
-      case WIFI_REASON_NO_AP_FOUND: Serial.print(": AP not found"); break;
-      case WIFI_REASON_AUTH_FAIL: Serial.print(": authentication failed"); break;
-      case WIFI_REASON_AUTH_EXPIRE: Serial.print(": authentication expired"); break;
-      case WIFI_REASON_HANDSHAKE_TIMEOUT:
-        Serial.print(": WPA handshake timeout");
-        break;
-      case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
-        Serial.print(": WPA 4-way handshake timeout");
-        break;
-      case WIFI_REASON_ASSOC_FAIL: Serial.print(": association failed"); break;
-      default: break;
-    }
-    Serial.println(").");
-  }
-}
-
-static void serviceWifiAndCddb() {
-  const bool configured = strlen(WIFI_SSID) != 0;
-  if (!configured) return;
-
-  if (!wifiScanFinished) {
-    if (!wifiScanStarted) {
-      wifiScanStarted = true;
-      Serial.println("Scanning nearby Wi-Fi access points...");
-      WiFi.scanNetworks(true, true);
-      return;
-    }
-
-    const int16_t count = WiFi.scanComplete();
-    if (count == WIFI_SCAN_RUNNING) return;
-    wifiScanFinished = true;
-    if (count == WIFI_SCAN_FAILED) {
-      Serial.println("Wi-Fi scan failed; continuing with connection.");
-    } else {
-      Serial.printf("Wi-Fi scan complete: %d AP(s) found.\n", count);
-      for (int16_t i = 0; i < count; ++i) {
-        if (WiFi.SSID(i) == WIFI_SSID) {
-          configuredWifiAuth = WiFi.encryptionType(i);
-          configuredWifiChannel = WiFi.channel(i);
-          const uint8_t *bssid = WiFi.BSSID(i);
-          if (bssid != nullptr) {
-            memcpy(configuredWifiBssid, bssid, sizeof(configuredWifiBssid));
-            configuredWifiBssidFound = true;
-          }
-        }
-        Serial.printf("  %2d: RSSI %4d dBm  CH %2d  %-9s  %s%s\n", i + 1,
-                      WiFi.RSSI(i), WiFi.channel(i),
-                      wifiAuthName(WiFi.encryptionType(i)),
-                      WiFi.SSID(i).length() ? WiFi.SSID(i).c_str()
-                                           : "<hidden>",
-                      WiFi.SSID(i) == WIFI_SSID ? "  <-- configured" : "");
-      }
-    }
-    WiFi.scanDelete();
-  }
-
-  if (WiFi.status() != WL_CONNECTED) {
-    if (wifiWasConnected) {
-      wifiWasConnected = false;
-      Serial.println("Wi-Fi disconnected.");
-    }
-    if (!wifiBeginIssued) {
-      wifiBeginIssued = true;
-      Serial.printf("Connecting Wi-Fi: %s (password length %u)\n", WIFI_SSID,
-                    (unsigned)strlen(WIFI_PASSWORD));
-      Serial.printf("ESP32 station MAC: %s\n", WiFi.macAddress().c_str());
-      WiFi.setAutoReconnect(true);
-      WiFi.setSleep(false);
-      WiFi.setTxPower(WIFI_POWER_8_5dBm);
-      Serial.printf("Wi-Fi TX power set to %.1f dBm.\n",
-                    (int)WiFi.getTxPower() / 4.0f);
-      // Only lower the security floor when the configured AP is actually WEP.
-      // Keeping WPA2 as the floor for WPA2/WPA3 networks avoids mixing the
-      // legacy compatibility setting into a normal WPA connection.
-      WiFi.setMinSecurity(configuredWifiAuth == WIFI_AUTH_WEP
-                              ? WIFI_AUTH_WEP
-                              : WIFI_AUTH_WPA2_PSK);
-      if (configuredWifiBssidFound) {
-        Serial.printf("Locking connection to channel %ld, BSSID "
-                      "%02X:%02X:%02X:%02X:%02X:%02X\n",
-                      (long)configuredWifiChannel, configuredWifiBssid[0],
-                      configuredWifiBssid[1], configuredWifiBssid[2],
-                      configuredWifiBssid[3], configuredWifiBssid[4],
-                      configuredWifiBssid[5]);
-        WiFi.begin(WIFI_SSID, WIFI_PASSWORD, configuredWifiChannel,
-                   configuredWifiBssid);
-      } else {
-        WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-      }
-    }
-    return;
-  }
-
-  if (!wifiWasConnected) {
-    wifiWasConnected = true;
-    Serial.print("Wi-Fi connected, IP: ");
-    Serial.println(WiFi.localIP());
-  }
-  if (cddbLookupRequested && !cddbLookupRunning && tocTrackCount > 0 &&
-      discLeadOutFound) {
-    cddbLookupRequested = false;
-    cddbLookupRunning = true;
-    if (xTaskCreate(cddbLookupTask, "cddb", 12288, nullptr, 1, nullptr) !=
-        pdPASS) {
-      cddbLookupRunning = false;
-      cddbLookupRequested = true;
-      Serial.println("CDDB: could not start lookup task.");
-    }
-  }
 }
 
 static void printCdAudioSector(const uint8_t *data, size_t length) {
@@ -1121,17 +697,6 @@ static void handleBotTransfer(usb_transfer_t *transfer) {
         } else if (tocTrackCount > 0 && tocTracks[0].isAudio &&
                    discLeadOutFound &&
                    discLeadOutLba > tocTracks[0].startLba) {
-          ++discGeneration;
-          cddbMetadataReady = false;
-          cddbCandidatesReady = false;
-          cddbCandidateCount = 0;
-          cddbReadCandidateRequested = -1;
-          cddbStatus = CddbStatus::Idle;
-          cddbDiscTitle = "";
-          cddbCategory = "";
-          cddbDiscIdText = "";
-          for (String &title : cddbTrackTitles) title = "";
-          requestCddbLookup();
           uint8_t initialTrackIndex = 0;
           if (shuffleEnabled) {
             buildShuffleOrder();
@@ -1476,16 +1041,7 @@ static void handleClientEvent(const usb_host_client_event_msg_t *event, void *) 
   } else if (event->event == USB_HOST_CLIENT_EVENT_DEV_GONE) {
     if (event->dev_gone.dev_hdl == usbDevice) {
       Serial.println("\nUSB device disconnected.");
-      ++discGeneration;
-      cddbLookupRequested = false;
-      cddbMetadataReady = false;
-      cddbCandidatesReady = false;
-      cddbCandidateCount = 0;
-      cddbReadCandidateRequested = -1;
-      cddbStatus = CddbStatus::Idle;
-      cddbDiscTitle = "";
-      for (String &title : cddbTrackTitles) title = "";
-      playbackAbort = true;
+                                          playbackAbort = true;
       playbackPaused = false;
       pauseKeepAlive = false;
       tocTrackCount = 0;
@@ -1528,44 +1084,25 @@ struct UiButton {
 };
 
 static void updateButton(UiButton &button);
-
-// Physical layout:
-//   PREV   PLAY   NEXT
-//   SEEK-  STOP   SEEK+
-//                    MENU
 static UiButton uiButtons[] = {
     {BUTTON_PREV_PIN, true, true, 0, 0, 0, false, false, false, false},
     {BUTTON_PLAY_PIN, true, true, 0, 0, 0, false, false, false, false},
     {BUTTON_NEXT_PIN, true, true, 0, 0, 0, false, false, false, false},
     {BUTTON_SEEK_BACK_PIN, true, true, 0, 0, 0, false, false, false, false},
     {BUTTON_STOP_PIN, true, true, 0, 0, 0, false, false, false, false},
-    {BUTTON_SEEK_FORWARD_PIN, true, true, 0, 0, 0, false, false, false, false},
-    {BUTTON_MENU_PIN, true, true, 0, 0, 0, false, false, false, false},
-};
-
-enum ButtonIndex : uint8_t {
-  BI_PREV = 0,
-  BI_PLAY,
-  BI_NEXT,
-  BI_SEEK_BACK,
-  BI_STOP,
-  BI_SEEK_FORWARD,
-  BI_MENU,
+    {BUTTON_SEEK_FWD_PIN, true, true, 0, 0, 0, false, false, false, false},
 };
 
 static void updateButton(UiButton &button) {
   button.pressEvent = false;
   button.releaseEvent = false;
   button.repeatEvent = false;
-
   const bool raw = digitalRead(button.pin);
   const uint32_t now = millis();
-
   if (raw != button.raw) {
     button.raw = raw;
     button.changedAt = now;
   }
-
   if (raw != button.stable && now - button.changedAt >= 30) {
     button.stable = raw;
     if (!raw) {
@@ -1577,8 +1114,6 @@ static void updateButton(UiButton &button) {
       button.releaseEvent = true;
     }
   }
-
-  // Only SEEK-/SEEK+ repeat while held. Other buttons remain one-shot.
   if (!button.stable && now - button.pressedAt >= 600 &&
       now - button.repeatedAt >= 250) {
     button.repeatedAt = now;
@@ -1668,6 +1203,9 @@ static void applyPlayModeWithoutSeeking() {
           : discLeadOutLba;
   playbackSectorTarget = desiredEndLba - playbackStartLba;
 
+  // If a previous single-track mode already stopped the reader while its
+  // buffered audio is still draining, extending the boundary can resume from
+  // the following sector without resetting audible position or the buffer.
   if (!stopAtTrackEnd && readCdFinished && botPhase == BotPhase::Idle &&
       readCdLba + 1 < desiredEndLba) {
     readCdFinished = false;
@@ -1716,71 +1254,30 @@ static void requestRelativeSeek(int32_t sectors) {
 
 static void handleUiButtons() {
   for (UiButton &button : uiButtons) updateButton(button);
+  UiButton &prev = uiButtons[0];
+  UiButton &play = uiButtons[1];
+  UiButton &next = uiButtons[2];
+  UiButton &seekBack = uiButtons[3];
+  UiButton &stop = uiButtons[4];
+  UiButton &seekFwd = uiButtons[5];
 
-  UiButton &prev = uiButtons[BI_PREV];
-  UiButton &play = uiButtons[BI_PLAY];
-  UiButton &next = uiButtons[BI_NEXT];
-  UiButton &seekBack = uiButtons[BI_SEEK_BACK];
-  UiButton &stop = uiButtons[BI_STOP];
-  UiButton &seekForward = uiButtons[BI_SEEK_FORWARD];
-  UiButton &menu = uiButtons[BI_MENU];
-
-  // MENU toggles between the normal screen, playback options, and CDDB
-  // candidate selection. STOP always returns to the normal screen.
-  if (menu.pressEvent) {
-    if (uiMode == UiMode::Track) {
-      uiMode = UiMode::PlayMode;
-    } else if (uiMode == UiMode::PlayMode) {
-      uiMode = UiMode::Cddb;
-    } else {
-      uiMode = UiMode::Track;
-    }
+  if (prev.releaseEvent && !prev.longUsed && tocTrackCount) {
+    requestTrack(displayedTrackIndex > 0 ? displayedTrackIndex - 1 : 0);
   }
-
-  if (stop.pressEvent) {
-    if (uiMode != UiMode::Track) {
-      uiMode = UiMode::Track;
-    } else {
-      stopPlayback();
-    }
+  if (next.releaseEvent && !next.longUsed && tocTrackCount) {
+    requestTrack(displayedTrackIndex + 1 < tocTrackCount
+                     ? displayedTrackIndex + 1 : 0);
   }
+  if (seekBack.pressEvent) requestRelativeSeek(-5 * 75);
+  if (seekBack.repeatEvent) requestRelativeSeek(-5 * 75);
+  if (seekFwd.pressEvent) requestRelativeSeek(5 * 75);
+  if (seekFwd.repeatEvent) requestRelativeSeek(5 * 75);
 
-  if (uiMode == UiMode::Track) {
-    // PREV/NEXT are dedicated track controls.
-    if (prev.releaseEvent && !prev.longUsed) {
-      if (shuffleEnabled && shuffleOrderPosition > 0) {
-        requestTrack(shuffleOrder[shuffleOrderPosition - 1]);
-      } else if (shuffleEnabled && shuffleOrderCount > 0) {
-        requestTrack(shuffleOrder[shuffleOrderPosition]);
-      } else if (!shuffleEnabled) {
-        requestTrack(displayedTrackIndex > 0 ? displayedTrackIndex - 1 : 0);
-      }
-    }
-
-    if (next.releaseEvent && !next.longUsed) {
-      if (shuffleEnabled) {
-        requestTrack(shuffleOrderPosition + 1 < shuffleOrderCount
-                         ? shuffleOrder[shuffleOrderPosition + 1]
-                         : shuffleOrder[0]);
-      } else if (tocTrackCount > 0) {
-        requestTrack(displayedTrackIndex + 1 < tocTrackCount
-                         ? displayedTrackIndex + 1
-                         : 0);
-      }
-    }
-
-    // SEEK-/SEEK+ perform 5-second relative seeks on a short press and
-    // repeat every 250 ms while held after the 600 ms long-press threshold.
-    if (seekBack.pressEvent) requestRelativeSeek(-5 * 75);
-    if (seekForward.pressEvent) requestRelativeSeek(5 * 75);
-    if (seekBack.repeatEvent) requestRelativeSeek(-5 * 75);
-    if (seekForward.repeatEvent) requestRelativeSeek(5 * 75);
-
-    if (play.releaseEvent && !play.longUsed) {
-      if (playbackFinished || readCdFinished) {
-        requestTrack(displayedTrackIndex);
-        return;
-      }
+  if (stop.pressEvent) stopPlayback();
+  if (play.releaseEvent && !play.longUsed) {
+    if (playbackFinished || readCdFinished) {
+      requestTrack(displayedTrackIndex);
+    } else {
       playbackPaused = !playbackPaused;
       Serial.println(playbackPaused ? "Paused." : "Playing.");
       if (!playbackPaused && readPausedWaiting && botPhase == BotPhase::Idle) {
@@ -1790,346 +1287,76 @@ static void handleUiButtons() {
         startScsiCommand(ScsiCommand::ReadCd);
       }
     }
-  } else if (uiMode == UiMode::PlayMode) {
-    // PREV = shuffle, NEXT = repeat, PLAY = clear both.
-    if (prev.pressEvent) {
-      shuffleEnabled = !shuffleEnabled;
-      if (shuffleEnabled) {
-        buildShuffleOrder(displayedTrackIndex);
-      } else {
-        shuffleOrderCount = 0;
-        shuffleOrderPosition = 0;
-      }
-      applyPlayModeWithoutSeeking();
-    }
-    if (next.pressEvent) {
-      if (repeatMode == RepeatMode::Off) repeatMode = RepeatMode::All;
-      else if (repeatMode == RepeatMode::All) repeatMode = RepeatMode::One;
-      else repeatMode = RepeatMode::Off;
-      applyPlayModeWithoutSeeking();
-    }
-    if (play.releaseEvent && !play.longUsed) {
-      const bool modeWasActive =
-          shuffleEnabled || repeatMode != RepeatMode::Off;
-      shuffleEnabled = false;
-      repeatMode = RepeatMode::Off;
-      shuffleOrderCount = 0;
-      shuffleOrderPosition = 0;
-      if (modeWasActive) applyPlayModeWithoutSeeking();
-    }
-  } else if (uiMode == UiMode::Cddb && cddbCandidatesReady &&
-             cddbCandidateCount > 0) {
-    if (prev.pressEvent) {
-      cddbCandidateSelection =
-          cddbCandidateSelection == 0
-              ? cddbCandidateCount - 1
-              : cddbCandidateSelection - 1;
-    }
-    if (next.pressEvent) {
-      cddbCandidateSelection =
-          (cddbCandidateSelection + 1) % cddbCandidateCount;
-    }
-    if (play.releaseEvent && !play.longUsed) {
-      cddbReadCandidateRequested = cddbCandidateSelection;
-      cddbLookupRequested = true;
-      cddbStatus = CddbStatus::Reading;
-      Serial.printf("CDDB candidate %u selected: %s\n",
-                    cddbCandidateSelection + 1,
-                    cddbCandidates[cddbCandidateSelection].title.c_str());
-      uiMode = UiMode::Track;
-    }
   }
-}
-
-static void drawTrackIcon(int x, int y) {
-  oled.drawDisc(x + 3, y + 8, 3, U8G2_DRAW_ALL);
-  oled.drawLine(x + 6, y + 8, x + 6, y);
-  oled.drawLine(x + 6, y, x + 11, y + 2);
-}
-
-static void drawPlaybackIcon(int x, int y) {
-  if (playbackFinished) {
-    oled.drawBox(x + 2, y + 2, 8, 8);
-  } else if (playbackPaused) {
-    oled.drawBox(x + 2, y + 1, 3, 10);
-    oled.drawBox(x + 8, y + 1, 3, 10);
-  } else {
-    oled.drawTriangle(x + 2, y + 1, x + 2, y + 11, x + 11, y + 6);
-  }
-}
-
-static void drawShuffleIcon(int x, int y) {
-  oled.drawLine(x, y + 2, x + 4, y + 2);
-  oled.drawLine(x + 4, y + 2, x + 10, y + 9);
-  oled.drawLine(x + 10, y + 9, x + 14, y + 9);
-  oled.drawLine(x + 11, y + 6, x + 14, y + 9);
-  oled.drawLine(x + 11, y + 12, x + 14, y + 9);
-  oled.drawLine(x, y + 9, x + 4, y + 9);
-  oled.drawLine(x + 4, y + 9, x + 7, y + 6);
-}
-
-static void drawRepeatIcon(int x, int y, bool one) {
-  oled.drawLine(x + 2, y + 2, x + 12, y + 2);
-  oled.drawLine(x + 12, y + 2, x + 15, y + 5);
-  oled.drawLine(x + 12, y + 2, x + 12, y + 6);
-  oled.drawLine(x + 13, y + 10, x + 3, y + 10);
-  oled.drawLine(x + 3, y + 10, x, y + 7);
-  oled.drawLine(x + 3, y + 10, x + 3, y + 6);
-  if (one) {
-    oled.setFont(u8g2_font_4x6_tf);
-    oled.drawStr(x + 6, y + 9, "1");
-    oled.setFont(u8g2_font_6x12_tf);
-  }
-}
-
-static void drawWifiIcon(int x, int y) {
-  oled.drawDisc(x + 6, y + 10, 1, U8G2_DRAW_ALL);
-  oled.drawCircle(x + 6, y + 10, 4,
-                  U8G2_DRAW_UPPER_LEFT | U8G2_DRAW_UPPER_RIGHT);
-  oled.drawCircle(x + 6, y + 10, 7,
-                  U8G2_DRAW_UPPER_LEFT | U8G2_DRAW_UPPER_RIGHT);
-}
-
-static void drawDatabaseIcon(int x, int y) {
-  oled.drawEllipse(x + 6, y + 3, 6, 2, U8G2_DRAW_ALL);
-  oled.drawLine(x, y + 3, x, y + 10);
-  oled.drawLine(x + 12, y + 3, x + 12, y + 10);
-  oled.drawEllipse(x + 6, y + 10, 6, 2,
-                   U8G2_DRAW_LOWER_LEFT | U8G2_DRAW_LOWER_RIGHT);
-}
-
-static const char *cddbStatusText(CddbStatus status) {
-  switch (status) {
-    case CddbStatus::Idle: return "IDLE";
-    case CddbStatus::WaitingWifi: return "WAITING WI-FI";
-    case CddbStatus::Querying: return "QUERYING";
-    case CddbStatus::Reading: return "READING ENTRY";
-    case CddbStatus::Ready: return "READY";
-    case CddbStatus::NoMatch: return "NO MATCH";
-    case CddbStatus::NetworkError: return "NETWORK ERROR";
-  }
-  return "UNKNOWN";
-}
-
-static size_t nextUtf8Byte(const String &text, size_t offset) {
-  if (offset >= text.length()) return 0;
-  ++offset;
-  while (offset < text.length() &&
-         ((uint8_t)text[offset] & 0xC0) == 0x80) {
-    ++offset;
-  }
-  return offset;
-}
-
-static void drawScrollingMetadata(const String &text, uint8_t y,
-                                  uint8_t trackIndex) {
-  static String scrollText;
-  static String previousText;
-  static uint8_t previousTrack = 0xFF;
-  static size_t byteOffset = 0;
-  static uint32_t changedAt = 0;
-  static uint32_t advancedAt = 0;
-  static bool needsScroll = false;
-
-  oled.setFont(u8g2_font_b12_t_japanese3);
-  if (text != previousText || trackIndex != previousTrack) {
-    previousText = text;
-    previousTrack = trackIndex;
-    scrollText = text + "   ";
-    byteOffset = 0;
-    changedAt = millis();
-    advancedAt = millis();
-    // Font lookup is relatively expensive for the large Japanese font. Do
-    // the full-string width scan only when the title changes, not every frame.
-    needsScroll = oled.getUTF8Width(text.c_str()) > 128;
-  }
-
-  if (!needsScroll) {
-    oled.drawUTF8(0, y, text.c_str());
-    return;
-  }
-
-  if (millis() - changedAt >= 1500 && millis() - advancedAt >= 260) {
-    advancedAt = millis();
-    byteOffset = nextUtf8Byte(scrollText, byteOffset);
-    if (byteOffset >= scrollText.length()) {
-      scrollText = text + "   ";
-      byteOffset = 0;
-    }
-  }
-
-  // Render only the small visible window. Passing the entire remainder of a
-  // long UTF-8 title makes U8g2 look up many off-screen Japanese glyphs and
-  // can delay the USB host loop enough to starve CD audio.
-  char visible[96] = {};
-  size_t source = byteOffset;
-  size_t output = 0;
-  uint8_t characters = 0;
-  uint16_t estimatedWidth = 0;
-  while (estimatedWidth < 144 && characters < 28 &&
-         output + 4 < sizeof(visible)) {
-    if (source >= scrollText.length()) source = 0;
-    const size_t next = nextUtf8Byte(scrollText, source);
-    const size_t bytes = next > source ? next - source : 1;
-    if (output + bytes >= sizeof(visible)) break;
-    memcpy(visible + output, scrollText.c_str() + source, bytes);
-    output += bytes;
-    source = next;
-    // The 12 px Japanese font uses roughly half width for ASCII and full
-    // width for multibyte Japanese glyphs. Keep enough characters to cover
-    // the OLED plus a small clipping margin without scanning the whole title.
-    estimatedWidth += bytes == 1 ? 6 : 12;
-    ++characters;
-  }
-  visible[output] = '\0';
-  oled.drawUTF8(0, y, visible);
 }
 
 static void drawUi() {
   static uint32_t lastDraw = 0;
-  if (millis() - lastDraw < 100) return;
+  if (millis() - lastDraw < 200) return;
   lastDraw = millis();
 
-  const uint8_t trackIndex =
-      tocTrackCount == 0 ? 0 : min(displayedTrackIndex,
-                                   (uint8_t)(tocTrackCount - 1));
-  const int32_t trackStart =
-      tocTrackCount == 0 ? 0 : tocTracks[trackIndex].startLba;
-  const int32_t trackEnd = tocTrackCount == 0
-                               ? 1
-                               : (trackIndex + 1 < tocTrackCount
-                                      ? tocTracks[trackIndex + 1].startLba
-                                      : discLeadOutLba);
-  const int32_t position = constrain((int32_t)playbackPlayedLba,
-                                     trackStart, trackEnd);
-  const uint32_t elapsedSeconds =
-      position > trackStart ? (position - trackStart) / 75 : 0;
-  const uint32_t durationSectors = max(1L, trackEnd - trackStart);
-  const uint8_t progress =
-      (uint32_t)(position - trackStart) * 124 / durationSectors;
-
-  char line[24];
   oled.clearBuffer();
+  char line[32];
+
+  // Row 1: drive/player state (baseline y=11)
   oled.setFont(u8g2_font_6x12_tf);
-
   const PlayerStatus status = playerStatus;
-  if (uiMode == UiMode::Cddb) {
-    const CddbStatus statusNow = cddbStatus;
-    if (WiFi.status() == WL_CONNECTED) drawWifiIcon(114, 0);
-    if (cddbLookupRunning && ((millis() / 350) & 1) == 0) {
-      drawDatabaseIcon(98, 0);
-    }
-    if (!cddbCandidatesReady || cddbCandidateCount == 0) {
-      oled.drawStr(0, 11, "CDDB");
-      const char *statusText = cddbStatusText(statusNow);
-      oled.drawStr(max(0, (128 - (int)strlen(statusText) * 6) / 2), 34,
-                   statusText);
-      oled.drawStr(0, 62, "MODE: EXIT");
-      oled.sendBuffer();
-      return;
-    }
-    const uint8_t candidateCount = cddbCandidateCount;
-    const uint8_t requestedSelection = cddbCandidateSelection;
-    const uint8_t selected =
-        min(requestedSelection, (uint8_t)(candidateCount - 1));
-    snprintf(line, sizeof(line), "CDDB %s %02u/%02u",
-             statusNow == CddbStatus::Ready ? "OK" : "--", selected + 1,
-             candidateCount);
-    oled.drawStr(0, 11, line);
-    drawScrollingMetadata(cddbCandidates[selected].title, 31,
-                          100 + selected);
-    oled.setFont(u8g2_font_6x12_tf);
-    oled.drawStr(0, 48, "UP/DOWN: SELECT");
-    oled.drawStr(0, 62, "ACTION: APPLY");
-    oled.sendBuffer();
-    return;
+  const char *statusText = "STOPPED";
+  switch (status) {
+    case PlayerStatus::WaitingDrive: statusText = "WAITING FOR DRIVE"; break;
+    case PlayerStatus::CheckingDisc: statusText = "CHECKING DRIVE"; break;
+    case PlayerStatus::WaitingDisc: statusText = "INSERT DISC"; break;
+    case PlayerStatus::SpinningUp: statusText = "SPINNING UP"; break;
+    case PlayerStatus::ReadingToc: statusText = "READING TOC"; break;
+    case PlayerStatus::Buffering: statusText = "BUFFERING"; break;
+    case PlayerStatus::Playing: statusText = "PLAYING"; break;
+    case PlayerStatus::Paused: statusText = "PAUSED"; break;
+    case PlayerStatus::Stopped: statusText = "STOPPED"; break;
+    case PlayerStatus::Error: statusText = "DRIVE ERROR"; break;
   }
-  if (status == PlayerStatus::WaitingDrive ||
-      status == PlayerStatus::CheckingDisc ||
-      status == PlayerStatus::WaitingDisc ||
-      status == PlayerStatus::SpinningUp ||
-      status == PlayerStatus::ReadingToc ||
-      status == PlayerStatus::Buffering || status == PlayerStatus::Error) {
-    const char *statusText = "PLEASE WAIT";
-    switch (status) {
-      case PlayerStatus::WaitingDrive: statusText = "WAITING FOR DRIVE"; break;
-      case PlayerStatus::CheckingDisc: statusText = "CHECKING DISC"; break;
-      case PlayerStatus::WaitingDisc: statusText = "NO DISC - INSERT"; break;
-      case PlayerStatus::SpinningUp: statusText = "SPINNING UP"; break;
-      case PlayerStatus::ReadingToc: statusText = "READING TOC"; break;
-      case PlayerStatus::Buffering: statusText = "BUFFERING AUDIO"; break;
-      case PlayerStatus::Error: statusText = "ERROR"; break;
-      default: break;
-    }
-    const int16_t x = max(0, (128 - (int)strlen(statusText) * 6) / 2);
-    oled.drawStr(x, 28, statusText);
-    snprintf(line, sizeof(line), "LINE OUT MAX  MODE:%s",
-             uiMode == UiMode::Track
-                 ? "TRK"
-                 : (uiMode == UiMode::PlayMode ? "OPT" : "CDB"));
-    oled.drawStr(0, 62, line);
-    if (WiFi.status() == WL_CONNECTED) drawWifiIcon(96, 0);
-    if (cddbLookupRunning && ((millis() / 350) & 1) == 0) {
-      drawDatabaseIcon(78, 0);
-    }
-    oled.sendBuffer();
-    return;
+  oled.drawStr(0, 11, statusText);
+
+  if (tocTrackCount > 0) {
+    const uint8_t idx = min(displayedTrackIndex, (uint8_t)(tocTrackCount - 1));
+    const int32_t start = tocTracks[idx].startLba;
+    const int32_t end = (idx + 1 < tocTrackCount)
+                            ? tocTracks[idx + 1].startLba : discLeadOutLba;
+    const int32_t pos = constrain((int32_t)playbackPlayedLba, start, end);
+    const uint32_t sec = pos > start ? (pos - start) / 75 : 0;
+
+    // Row 2: track number (baseline y=27)
+    snprintf(line, sizeof(line), "TRACK %02u/%02u", tocTracks[idx].number,
+             tocTrackCount);
+    oled.drawStr(0, 27, line);
+
+    // Row 3: elapsed time (baseline y=40)
+    snprintf(line, sizeof(line), "%02lu:%02lu",
+             (unsigned long)(sec / 60), (unsigned long)(sec % 60));
+    oled.drawStr(0, 40, line);
+
+    // Progress bar occupies its own row; it no longer touches the button legend.
+    const int32_t duration = max(1L, end - start);
+    const uint16_t progress = (uint32_t)(pos - start) * 122 / duration;
+    oled.drawFrame(1, 44, 126, 8);
+    if (progress > 0) oled.drawBox(3, 46, progress, 4);
+  } else {
+    oled.drawStr(0, 29, "NO AUDIO DISC");
   }
 
-  drawTrackIcon(0, 1);
-  snprintf(line, sizeof(line), "%02u/%02u",
-           tocTrackCount ? tocTracks[trackIndex].number : 0, tocTrackCount);
-  oled.drawStr(14, 11, line);
-  drawPlaybackIcon(112, 0);
-  if (WiFi.status() == WL_CONNECTED) drawWifiIcon(94, 0);
-  if (cddbLookupRunning && ((millis() / 350) & 1) == 0) {
-    drawDatabaseIcon(77, 0);
-  }
-
-  const bool showMetadata = cddbMetadataReady &&
-                            ((status == PlayerStatus::Stopped &&
-                              cddbDiscTitle.length() != 0) ||
-                             cddbTrackTitles[trackIndex].length() != 0);
-  if (showMetadata) {
-    const String &metadata =
-        status == PlayerStatus::Stopped ? cddbDiscTitle
-                                        : cddbTrackTitles[trackIndex];
-    drawScrollingMetadata(metadata, 26, trackIndex);
-    oled.setFont(u8g2_font_6x12_tf);
-  }
-  snprintf(line, sizeof(line), "%02lu:%02lu       LINE MAX",
-           (unsigned long)(elapsedSeconds / 60),
-           (unsigned long)(elapsedSeconds % 60));
-  const uint8_t timeY = showMetadata ? 40 : 28;
-  const uint8_t progressY = showMetadata ? 43 : 36;
-  oled.drawStr(0, timeY, line);
-  oled.drawFrame(1, progressY, 126, 7);
-  if (progress > 0) oled.drawBox(3, progressY + 2, progress, 3);
-  snprintf(line, sizeof(line), "MODE:%s",
-           uiMode == UiMode::Track
-               ? "TRK"
-               : (uiMode == UiMode::PlayMode ? "OPT" : "CDB"));
-  oled.drawStr(0, 62, line);
-  if (shuffleEnabled) drawShuffleIcon(78, 50);
-  if (repeatMode != RepeatMode::Off) {
-    drawRepeatIcon(105, 50, repeatMode == RepeatMode::One);
-  }
+  // Row 4: compact six-button legend (baseline y=63).
+  // 5x8 font keeps the complete legend within the 128-pixel display width.
+  oled.setFont(u8g2_font_5x8_tf);
+  oled.drawStr(0, 63, "PRE PLAY NEXT -5 STOP +5");
   oled.sendBuffer();
 }
 
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("\nESP32-S3 USB CD player - 7-button digital input version");
-  randomSeed(esp_random());
-  WiFi.onEvent(handleWifiEvent);
-  WiFi.mode(WIFI_STA);
-
+  Serial.println("\nESP32-S3 USB CD player (Wi-Fi/CDDB disabled)");
   Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN);
   Wire.setClock(400000);
   oled.begin();
-  // All seven buttons are ordinary active-low digital inputs.
-  // Each switch connects its GPIO directly to GND when pressed.
   for (UiButton &button : uiButtons) {
     pinMode(button.pin, INPUT_PULLUP);
   }
@@ -2168,7 +1395,6 @@ void setup() {
 }
 
 void loop() {
-  serviceWifiAndCddb();
   if (usbClient == nullptr) {
     delay(1000);
     return;
