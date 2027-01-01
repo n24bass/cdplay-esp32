@@ -2,6 +2,8 @@
 #include <ESP_I2S.h>
 #include <U8g2lib.h>
 #include <Wire.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/stream_buffer.h"
 #include "usb/usb_host.h"
 
@@ -30,6 +32,9 @@ static U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(
     U8G2_R0, U8X8_PIN_NONE, OLED_SCL_PIN, OLED_SDA_PIN);
 static StreamBufferHandle_t audioBuffer = nullptr;
 static TaskHandle_t audioTaskHandle = nullptr;
+static TaskHandle_t uiTaskHandle = nullptr;
+static QueueHandle_t uiCommandQueue = nullptr;
+static QueueHandle_t uiSnapshotQueue = nullptr;
 static volatile uint32_t audioBytesWritten = 0;
 static volatile uint32_t audioUnderrunChunks = 0;
 static volatile bool playbackPaused = false;
@@ -39,7 +44,7 @@ static volatile bool playbackAbort = false;
 static volatile bool userStopRequested = false;
 static volatile bool readPausedWaiting = false;
 static volatile bool pauseKeepAlive = false;
-static bool stoppedMediaPoll = false;
+static volatile bool stoppedMediaPoll = false;
 
 static usb_host_client_handle_t usbClient = nullptr;
 static usb_device_handle_t usbDevice = nullptr;
@@ -104,6 +109,22 @@ enum class PlayerStatus : uint8_t {
   Error
 };
 static volatile PlayerStatus playerStatus = PlayerStatus::WaitingDrive;
+
+// UI task -> USB/CD loop: commands only. The UI task never calls SCSI/BOT code.
+enum class UiCommand : uint8_t {
+  Prev, PlayPause, Next, SeekBack, Stop, SeekForward
+};
+
+struct UiSnapshot {
+  PlayerStatus status;
+  uint8_t trackNumber;
+  uint8_t trackCount;
+  uint16_t elapsedSeconds;
+  uint8_t progressPercent;
+  bool hasDisc;
+};
+
+static void publishUiSnapshot();
 
 static void buildShuffleOrder(int firstTrackIndex = -1);
 
@@ -277,8 +298,9 @@ static bool startI2sAudio() {
     return false;
   }
 
-  if (xTaskCreate(audioOutputTask, "cdda_i2s", 4096, nullptr, 2,
-                  &audioTaskHandle) != pdPASS) {
+  // Core 0: time-critical I2S output. Keep this above the UI task priority.
+  if (xTaskCreatePinnedToCore(audioOutputTask, "cdda_i2s", 4096, nullptr, 3,
+                              &audioTaskHandle, 0) != pdPASS) {
     Serial.println("Could not create I2S output task.");
     i2s.end();
     vStreamBufferDelete(audioBuffer);
@@ -1252,7 +1274,14 @@ static void requestRelativeSeek(int32_t sectors) {
   }
 }
 
-static void handleUiButtons() {
+static void queueUiCommand(UiCommand command) {
+  if (uiCommandQueue != nullptr) {
+    // A short, non-blocking send prevents UI input from delaying OLED refresh.
+    xQueueSend(uiCommandQueue, &command, 0);
+  }
+}
+
+static void scanUiButtons() {
   for (UiButton &button : uiButtons) updateButton(button);
   UiButton &prev = uiButtons[0];
   UiButton &play = uiButtons[1];
@@ -1261,93 +1290,164 @@ static void handleUiButtons() {
   UiButton &stop = uiButtons[4];
   UiButton &seekFwd = uiButtons[5];
 
-  if (prev.releaseEvent && !prev.longUsed && tocTrackCount) {
-    requestTrack(displayedTrackIndex > 0 ? displayedTrackIndex - 1 : 0);
-  }
-  if (next.releaseEvent && !next.longUsed && tocTrackCount) {
-    requestTrack(displayedTrackIndex + 1 < tocTrackCount
-                     ? displayedTrackIndex + 1 : 0);
-  }
-  if (seekBack.pressEvent) requestRelativeSeek(-5 * 75);
-  if (seekBack.repeatEvent) requestRelativeSeek(-5 * 75);
-  if (seekFwd.pressEvent) requestRelativeSeek(5 * 75);
-  if (seekFwd.repeatEvent) requestRelativeSeek(5 * 75);
+  if (prev.releaseEvent && !prev.longUsed)
+    queueUiCommand(UiCommand::Prev);
+  if (next.releaseEvent && !next.longUsed)
+    queueUiCommand(UiCommand::Next);
 
-  if (stop.pressEvent) stopPlayback();
-  if (play.releaseEvent && !play.longUsed) {
-    if (playbackFinished || readCdFinished) {
-      requestTrack(displayedTrackIndex);
-    } else {
-      playbackPaused = !playbackPaused;
-      Serial.println(playbackPaused ? "Paused." : "Playing.");
-      if (!playbackPaused && readPausedWaiting && botPhase == BotPhase::Idle) {
-        readPausedWaiting = false;
-        pauseKeepAlive = false;
-        scsiCommandScheduled = false;
-        startScsiCommand(ScsiCommand::ReadCd);
-      }
+  if (seekBack.pressEvent || seekBack.repeatEvent)
+    queueUiCommand(UiCommand::SeekBack);
+  if (seekFwd.pressEvent || seekFwd.repeatEvent)
+    queueUiCommand(UiCommand::SeekForward);
+
+  if (stop.pressEvent)
+    queueUiCommand(UiCommand::Stop);
+  if (play.releaseEvent && !play.longUsed)
+    queueUiCommand(UiCommand::PlayPause);
+}
+
+// Called only by loop() on the USB/CD-control core.
+static void processUiCommands() {
+  UiCommand command;
+  while (uiCommandQueue != nullptr &&
+         xQueueReceive(uiCommandQueue, &command, 0) == pdTRUE) {
+    switch (command) {
+      case UiCommand::Prev:
+        if (tocTrackCount)
+          requestTrack(displayedTrackIndex > 0 ? displayedTrackIndex - 1 : 0);
+        break;
+
+      case UiCommand::Next:
+        if (tocTrackCount)
+          requestTrack(displayedTrackIndex + 1 < tocTrackCount
+                           ? displayedTrackIndex + 1 : 0);
+        break;
+
+      case UiCommand::SeekBack:
+        requestRelativeSeek(-5 * 75);
+        break;
+
+      case UiCommand::SeekForward:
+        requestRelativeSeek(5 * 75);
+        break;
+
+      case UiCommand::Stop:
+        stopPlayback();
+        break;
+
+      case UiCommand::PlayPause:
+        if (playbackFinished || readCdFinished) {
+          requestTrack(displayedTrackIndex);
+        } else {
+          playbackPaused = !playbackPaused;
+          Serial.println(playbackPaused ? "Paused." : "Playing.");
+          if (!playbackPaused && readPausedWaiting &&
+              botPhase == BotPhase::Idle) {
+            readPausedWaiting = false;
+            pauseKeepAlive = false;
+            scsiCommandScheduled = false;
+            startScsiCommand(ScsiCommand::ReadCd);
+          }
+        }
+        break;
     }
   }
 }
 
-static void drawUi() {
-  static uint32_t lastDraw = 0;
-  if (millis() - lastDraw < 200) return;
-  lastDraw = millis();
+static void publishUiSnapshot() {
+  if (uiSnapshotQueue == nullptr) return;
 
-  oled.clearBuffer();
-  char line[32];
+  UiSnapshot snapshot = {};
+  snapshot.status = playerStatus;
+  snapshot.hasDisc = (tocTrackCount > 0);
 
-  // Row 1: drive/player state (baseline y=11)
-  oled.setFont(u8g2_font_6x12_tf);
-  const PlayerStatus status = playerStatus;
-  const char *statusText = "STOPPED";
-  switch (status) {
-    case PlayerStatus::WaitingDrive: statusText = "WAITING FOR DRIVE"; break;
-    case PlayerStatus::CheckingDisc: statusText = "CHECKING DRIVE"; break;
-    case PlayerStatus::WaitingDisc: statusText = "INSERT DISC"; break;
-    case PlayerStatus::SpinningUp: statusText = "SPINNING UP"; break;
-    case PlayerStatus::ReadingToc: statusText = "READING TOC"; break;
-    case PlayerStatus::Buffering: statusText = "BUFFERING"; break;
-    case PlayerStatus::Playing: statusText = "PLAYING"; break;
-    case PlayerStatus::Paused: statusText = "PAUSED"; break;
-    case PlayerStatus::Stopped: statusText = "STOPPED"; break;
-    case PlayerStatus::Error: statusText = "DRIVE ERROR"; break;
-  }
-  oled.drawStr(0, 11, statusText);
+  if (snapshot.hasDisc) {
+    uint8_t idx = displayedTrackIndex;
+    if (idx >= tocTrackCount) idx = tocTrackCount - 1;
 
-  if (tocTrackCount > 0) {
-    const uint8_t idx = min(displayedTrackIndex, (uint8_t)(tocTrackCount - 1));
     const int32_t start = tocTracks[idx].startLba;
     const int32_t end = (idx + 1 < tocTrackCount)
                             ? tocTracks[idx + 1].startLba : discLeadOutLba;
     const int32_t pos = constrain((int32_t)playbackPlayedLba, start, end);
-    const uint32_t sec = pos > start ? (pos - start) / 75 : 0;
+    const int32_t duration = max(1L, end - start);
+    snapshot.trackNumber = tocTracks[idx].number;
+    snapshot.trackCount = tocTrackCount;
+    snapshot.elapsedSeconds = pos > start ? (pos - start) / 75 : 0;
+    snapshot.progressPercent =
+        (uint32_t)(pos - start) * 100U / (uint32_t)duration;
+  }
 
-    // Row 2: track number (baseline y=27)
-    snprintf(line, sizeof(line), "TRACK %02u/%02u", tocTracks[idx].number,
-             tocTrackCount);
+  // Length-one queue: only the newest display state matters.
+  xQueueOverwrite(uiSnapshotQueue, &snapshot);
+}
+
+static const char *statusTextForUi(PlayerStatus status) {
+  switch (status) {
+    case PlayerStatus::WaitingDrive: return "WAITING FOR DRIVE";
+    case PlayerStatus::CheckingDisc: return "CHECKING DRIVE";
+    case PlayerStatus::WaitingDisc: return "INSERT DISC";
+    case PlayerStatus::SpinningUp: return "SPINNING UP";
+    case PlayerStatus::ReadingToc: return "READING TOC";
+    case PlayerStatus::Buffering: return "BUFFERING";
+    case PlayerStatus::Playing: return "PLAYING";
+    case PlayerStatus::Paused: return "PAUSED";
+    case PlayerStatus::Stopped: return "STOPPED";
+    case PlayerStatus::Error: return "DRIVE ERROR";
+  }
+  return "UNKNOWN";
+}
+
+static void drawUi(const UiSnapshot &snapshot) {
+  oled.clearBuffer();
+  char line[32];
+
+  oled.setFont(u8g2_font_6x12_tf);
+  oled.drawStr(0, 11, statusTextForUi(snapshot.status));
+
+  if (snapshot.hasDisc) {
+    snprintf(line, sizeof(line), "TRACK %02u/%02u",
+             snapshot.trackNumber, snapshot.trackCount);
     oled.drawStr(0, 27, line);
 
-    // Row 3: elapsed time (baseline y=40)
-    snprintf(line, sizeof(line), "%02lu:%02lu",
-             (unsigned long)(sec / 60), (unsigned long)(sec % 60));
+    snprintf(line, sizeof(line), "%02u:%02u",
+             snapshot.elapsedSeconds / 60,
+             snapshot.elapsedSeconds % 60);
     oled.drawStr(0, 40, line);
 
-    // Progress bar occupies its own row; it no longer touches the button legend.
-    const int32_t duration = max(1L, end - start);
-    const uint16_t progress = (uint32_t)(pos - start) * 122 / duration;
     oled.drawFrame(1, 44, 126, 8);
-    if (progress > 0) oled.drawBox(3, 46, progress, 4);
+    const uint16_t width = (uint16_t)snapshot.progressPercent * 122U / 100U;
+    if (width > 0) oled.drawBox(3, 46, width, 4);
   } else {
     oled.drawStr(0, 29, "NO AUDIO DISC");
   }
 
-  // Row 4: compact six-button legend (baseline y=63).
-  // 5x8 font keeps the complete legend within the 128-pixel display width.
   oled.setFont(u8g2_font_5x8_tf);
   oled.drawStr(0, 63, "PRE PLAY NEXT -5 STOP +5");
   oled.sendBuffer();
+}
+
+// Core 0, low priority: button sampling and OLED only.
+// It exchanges small messages with loop(); it never touches USB/SCSI state.
+static void uiTask(void *) {
+  UiSnapshot snapshot = {};
+  uint32_t lastDraw = 0;
+
+  for (;;) {
+    scanUiButtons();
+
+    UiSnapshot newest;
+    if (xQueueReceive(uiSnapshotQueue, &newest, 0) == pdTRUE) {
+      snapshot = newest;
+    }
+
+    const uint32_t now = millis();
+    if (now - lastDraw >= 200) {
+      lastDraw = now;
+      drawUi(snapshot);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
 }
 
 void setup() {
@@ -1360,9 +1460,23 @@ void setup() {
   for (UiButton &button : uiButtons) {
     pinMode(button.pin, INPUT_PULLUP);
   }
-  drawUi();
+
+  // UI queues: UI -> loop commands, loop -> UI display snapshot.
+  uiCommandQueue = xQueueCreate(12, sizeof(UiCommand));
+  uiSnapshotQueue = xQueueCreate(1, sizeof(UiSnapshot));
+  if (uiCommandQueue == nullptr || uiSnapshotQueue == nullptr) {
+    Serial.println("Could not create UI queues.");
+    return;
+  }
 
   startI2sAudio();
+
+  // Core 0, priority 1. I2S task is priority 3 and can preempt this task.
+  if (xTaskCreatePinnedToCore(uiTask, "cd_ui", 4096, nullptr, 1,
+                              &uiTaskHandle, 0) != pdPASS) {
+    Serial.println("Could not create UI task.");
+    return;
+  }
 
 #ifdef USB_HOST_EN
   // ESP32-S3-USB-OTG board: route D+/D- to the HOST connector and enable
@@ -1404,8 +1518,8 @@ void loop() {
   uint32_t eventFlags = 0;
   usb_host_lib_handle_events(1, &eventFlags);
   usb_host_client_handle_events(usbClient, 1);
-  handleUiButtons();
-  drawUi();
+  processUiCommands();
+  publishUiSnapshot();
 
   if (autoStartTrackIndex >= 0 && botPhase == BotPhase::Idle) {
     const uint8_t next = autoStartTrackIndex;
